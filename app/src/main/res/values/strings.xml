@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ovoz Xizmati</string>
+
+    <string name="main_title">Ovoz Xizmati</string>
+    <string name="main_description">Bu ilova telefon raqamlarini va bitta harflarni to\'g\'ri talaffuz bilan o\'qiydigan nutq mexanizmi (RHVoice dvigateli ilova ichida, internetsiz ishlaydi). To\'liq ishlashi uchun uni tizimning standart nutqni sintez qilish (Text-to-Speech) mexanizmi sifatida tanlash kerak.</string>
+
+    <string name="status_checking">Holat tekshirilmoqda…</string>
+    <string name="status_is_default">✓ Bu ilova hozir standart nutq mexanizmi qilib tanlangan.</string>
+    <string name="status_not_default">✗ Bu ilova hali standart nutq mexanizmi qilib tanlanmagan.</string>
+
+    <string name="btn_open_tts_settings">Standart nutq mexanizmi qilib tanlash</string>
+    <string name="btn_check_rhvoice">Ovoz ma\'lumotlarini tekshirish</string>
+
+    <string name="dialog_title">Standart nutq mexanizmini o\'rnatish</string>
+    <string name="dialog_message">Ilova to\'g\'ri ishlashi uchun uni tizim sozlamalaridan standart nutq mexanizmi (Text-to-Speech) qilib tanlashingiz kerak. Hozir sozlamalarni ochamizmi?</string>
+    <string name="dialog_positive">Ha, ochish</string>
+    <string name="dialog_negative">Keyinroq</string>
+
+    <string name="rhvoice_ready_toast">Ovoz ma\'lumotlari tayyor ✓ (%d ta ovoz)</string>
+    <string name="rhvoice_missing_title">Ovoz ma\'lumotlari topilmadi</string>
+    <string name="rhvoice_missing_message">Ilova ichiga o\'ralgan ovoz ma\'lumotlarini chiqarib bo\'lmadi. Ilovani qayta o\'rnatib ko\'ring; muammo davom etsa, bu texnik xatolik bo\'lishi mumkin.</string>
+    <string name="rhvoice_missing_ok">Tushunarli</string>
+
+    <string name="voice_settings_title">Ovoz sozlamalari</string>
+    <string name="cyrillic_voice_button">Kirill (rus) matni uchun ovoz: %1$s</string>
+    <string name="latin_voice_button">Lotin (o\'zbek) matni uchun ovoz: %1$s</string>
+
+    <string name="last_crash_prefix">⚠️ Oldingi ishga tushishda xatolik yuz berdi:\n\n%1$s\n\n(Ushbu matnni uzoq bosib turing - o\'chirish uchun)</string>
+    <string name="crash_cleared_toast">Xato xabari o\'chirildi</string>
+
+    <string name="toast_no_tts_settings">Qurilmangizda nutq sozlamalari topilmadi</string>
+</resources>

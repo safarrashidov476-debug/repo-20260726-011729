@@ -1,0 +1,234 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch RHVoice source
+        # Plain clone instead of a git submodule: a submodule needs a real
+        # gitlink tree entry (created by `git submodule add`), which a simple
+        # file upload to GitHub's web UI does not create. This works no
+        # matter how the rest of the repo was pushed.
+        #
+        # --recurse-submodules is required: RHVoice's own build docs specify
+        # `git clone --recursive` because the C++ core vendors some
+        # third-party headers (at least Boost, per the include path RHVoice's
+        # own jni sources reference) as git submodules of the RHVoice repo
+        # itself, not as plain committed files. Without this, compiling
+        # native.cpp fails with "'boost/cstdint.hpp' file not found".
+        # --shallow-submodules keeps those submodule clones shallow too, to
+        # not blow up CI time now that we're pulling in all of Boost.
+        run: |
+          rm -rf external/RHVoice
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/RHVoice/RHVoice.git external/RHVoice
+
+      - name: Install Boost headers
+        # Modular Boost (post-1.66) doesn't ship a single boost/ include
+        # tree - each per-library submodule under external/libs/boost/libs/
+        # has its own include/boost/... subtree that needs merging into one
+        # aggregated external/libs/boost/include/boost/ before anything can
+        # #include "boost/whatever.hpp". Upstream's own build.gradle does
+        # this merge via a custom Gradle task that shells out to SCons
+        # (confirmed from F-Droid's build log), which we lost by replacing
+        # their build.gradle with our own.
+        #
+        # Tried reproducing it by copying each submodule's include/ dir
+        # (previous attempt) - but the current RHVoice HEAD's .gitmodules
+        # only registers 14 boost libraries, and "config" - which is where
+        # boost/cstdint.hpp actually lives - isn't one of them. That set
+        # has evidently drifted from what F-Droid's pinned build commit
+        # used, so mirroring "whatever RHVoice happens to submodule right
+        # now" is too fragile.
+        #
+        # Sidestepping that entirely: download the official boost.org
+        # release tarball instead. Official releases ship a single
+        # pre-merged boost/ header tree (the same merge step, just done
+        # once by the Boost release process instead of per-checkout), so
+        # this works regardless of which submodules RHVoice's repo does or
+        # doesn't register. Any reasonably recent release satisfies
+        # RHVoice's C++11 core - version choice here isn't sensitive.
+        run: |
+          BOOST_ROOT="external/RHVoice/external/libs/boost"
+          mkdir -p "$BOOST_ROOT/include"
+          curl -fsSL https://archives.boost.io/release/1.83.0/source/boost_1_83_0.tar.gz -o /tmp/boost.tar.gz
+          tar -xzf /tmp/boost.tar.gz -C /tmp boost_1_83_0/boost
+          rm -rf "$BOOST_ROOT/include/boost"
+          mv /tmp/boost_1_83_0/boost "$BOOST_ROOT/include/boost"
+          echo "--- Sanity check: boost/cstdint.hpp now present? ---"
+          find "$BOOST_ROOT/include/boost/cstdint.hpp"
+
+      - name: Generate pkg_config.h
+        # package_client.cpp does `#include "pkg_config.h"` to pick up the
+        # PKG_DIR_URL macro (the URL the app polls for the voice/language
+        # package directory). Upstream's own build.gradle generates this
+        # header from a Gradle property (RHVoice.pkgDirUrl /
+        # RHVoice.devPkgDirUrl, per RHVoice/packages' own README) - another
+        # generated file we lost by replacing their build.gradle with ours,
+        # same story as the Boost include merge.
+        #
+        # jni/generated is already on the include path in every compile
+        # invocation (visible in the CI log), so upstream's own build
+        # clearly expects generated headers to land there.
+        run: |
+          mkdir -p external/RHVoice/src/android/RHVoice-core/src/main/jni/generated
+          printf '%s\n' \
+            '#ifndef PKG_CONFIG_H' \
+            '#define PKG_CONFIG_H' \
+            '#define PKG_DIR_URL "https://rhvoice.org/download/packages-latest.json"' \
+            '#endif' \
+            > external/RHVoice/src/android/RHVoice-core/src/main/jni/generated/pkg_config.h
+
+      - name: Download voice data (Dilnavoz, Islom, Tatyana, Aleksandr)
+        # Bundling these into app assets so the app works fully offline
+        # (per project decision), instead of the normal RHVoice app's
+        # behavior of downloading voice packages on demand at runtime.
+        #
+        # The exact JSON schema of packages-latest.json and the exact
+        # archive format/layout of an individual Android voice package are
+        # both unverified - I could not browse or decode that file with my
+        # tools (it's served gzip-compressed). This script is written to
+        # fail loudly with full diagnostics (the raw matched JSON node, the
+        # full top-level shape) rather than silently produce something
+        # wrong, so a bad assumption here is a quick fix from real CI
+        # output instead of another blind guess.
+        run: |
+          python3 - <<'PYEOF'
+          import json, gzip, io, os, re, sys, urllib.request, zipfile
+
+          PKG_DIR_URL = "https://rhvoice.org/download/packages-latest.json"
+          WANTED = {
+              "uz": ["dilnavoz", "islom"],
+              "ru": ["tatyana", "tatiana", "aleksandr"],
+          }
+          ASSETS_ROOT = "app/src/main/assets/rhvoice-voices"
+
+          print(f"--- Fetching {PKG_DIR_URL} ---")
+          req = urllib.request.Request(PKG_DIR_URL, headers={"User-Agent": "curl/8"})
+          raw = urllib.request.urlopen(req, timeout=60).read()
+          try:
+              data = json.loads(raw)
+          except json.JSONDecodeError:
+              print("Not plain JSON, trying gzip decompression...")
+              data = json.loads(gzip.decompress(raw))
+          print(f"Top-level type: {type(data).__name__}")
+          if isinstance(data, dict):
+              print(f"Top-level keys: {list(data.keys())[:20]}")
+
+          # Recursively collect every dict node that looks like a voice entry
+          # (has a "name" whose value matches one of our targets), tagging it
+          # with the language code of whichever ancestor dict key looks like
+          # one, so we don't have to assume exactly where "uz"/"ru" sits in
+          # the tree.
+          found = []  # (lang, voice_key, node)
+
+          def walk(node, lang_hint):
+              if isinstance(node, dict):
+                  new_hint = lang_hint
+                  for k in ("uz", "ru"):
+                      if k in node and isinstance(node[k], (dict, list)):
+                          walk(node[k], k)
+                  name_val = node.get("name") or node.get("id")
+                  if isinstance(name_val, str):
+                      low = name_val.lower()
+                      for lang, names in WANTED.items():
+                          if any(n in low for n in names):
+                              found.append((lang, name_val, node))
+                  for k, v in node.items():
+                      if k in ("uz", "ru"):
+                          continue
+                      walk(v, lang_hint)
+              elif isinstance(node, list):
+                  for item in node:
+                      walk(item, lang_hint)
+
+          walk(data, None)
+
+          print(f"--- Matched {len(found)} voice entries ---")
+          for lang, name, node in found:
+              print(f"[{lang}] {name}: {json.dumps(node)[:500]}")
+
+          if not found:
+              print("!!! No matches - dumping first 2000 chars of raw structure for inspection !!!")
+              print(json.dumps(data)[:2000])
+              sys.exit(1)
+
+          def find_url(node):
+              for k, v in node.items():
+                  if isinstance(v, str) and v.startswith("http"):
+                      return v
+                  if isinstance(v, dict):
+                      u = find_url(v)
+                      if u:
+                          return u
+              return None
+
+          ok = True
+          for lang, name, node in found:
+              url = find_url(node)
+              if not url:
+                  print(f"!!! No download URL found for {name}, node={json.dumps(node)}")
+                  ok = False
+                  continue
+              dest_dir = os.path.join(ASSETS_ROOT, lang, re.sub(r'[^A-Za-z0-9_-]', '_', name))
+              os.makedirs(dest_dir, exist_ok=True)
+              print(f"Downloading {name} ({lang}) from {url} -> {dest_dir}")
+              archive_path = "/tmp/voice_download"
+              urllib.request.urlretrieve(url, archive_path)
+              try:
+                  with zipfile.ZipFile(archive_path) as zf:
+                      zf.extractall(dest_dir)
+                  print(f"  extracted {len(os.listdir(dest_dir))} top-level entries")
+              except zipfile.BadZipFile:
+                  print(f"  not a zip - copying raw file instead")
+                  import shutil
+                  shutil.copy(archive_path, os.path.join(dest_dir, "data.bin"))
+
+          if not ok:
+              sys.exit(1)
+          PYEOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Install NDK + CMake
+        run: |
+          echo "y" | ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --install "ndk;25.1.8937393" "cmake;3.22.1"
+
+      - name: Locate RHVoice-core's real native build files
+        # We guessed src/main/cpp/CMakeLists.txt in rhvoice-core.gradle.kts - this
+        # prints the real layout so we can fix that guess from facts, not another guess.
+        run: |
+          echo "--- RHVoice-core directory tree (4 levels) ---"
+          find external/RHVoice/src/android/RHVoice-core -maxdepth 4 | sort
+          echo "--- Any CMakeLists.txt anywhere under RHVoice-core ---"
+          find external/RHVoice/src/android/RHVoice-core -iname "CMakeLists.txt"
+          echo "--- Any Android.mk (ndk-build, not CMake) ---"
+          find external/RHVoice/src/android/RHVoice-core -iname "Android.mk"
+          echo "--- Upstream's own build.gradle (for reference, not used by our build) ---"
+          find external/RHVoice/src/android/RHVoice-core -maxdepth 1 -iname "build.gradle*" -exec cat {} \;
+          echo "--- TTSEngine.java location + constructor signature, if present ---"
+          find external/RHVoice/src/android/RHVoice-core -iname "TTSEngine.java" -exec echo {} \; -exec grep -n "public TTSEngine" {} \;
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+
+      - name: Build APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
